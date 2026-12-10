@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import re
 import warnings
+import sys
 import threading
 import uuid
 from typing import Optional, Callable
@@ -183,6 +185,48 @@ def _resolve_element_cs(sdata, element_type: str, name: str, preferred_cs: str =
     return preferred_cs
 
 
+def _allow_string_shape_ids(viewer_model):
+    """Keep SpatialData IDs when napari-spatialdata requires integer row labels."""
+    load_shapes = viewer_model.get_sdata_shapes
+
+    def load_with_original_ids(sdata, key, selected_cs, multi):
+        name = key.rsplit("_", 1)[0] if multi else key
+        shapes = sdata.shapes[name]
+        ids = shapes.index
+        try:
+            numeric = ids.astype(np.int64)
+            lossless = ids.astype(str).equals(numeric.astype(str))
+        except (TypeError, ValueError, OverflowError):
+            lossless = False
+        if lossless:
+            return load_shapes(sdata, key, selected_cs, multi)
+
+        # Use temporary row numbers only for napari-spatialdata's polygon
+        # conversion. Keep original IDs for the table join and layer metadata.
+        display_shapes = shapes.copy(deep=False)
+        display_shapes.index = pd.RangeIndex(len(shapes))
+        display_data = SpatialData(shapes={name: display_shapes})
+        layer = load_shapes(display_data, key, selected_cs, multi)
+        metadata = layer.metadata
+        metadata["sdata"] = sdata
+        metadata["indices"] = ids.take(metadata["indices"]).tolist()
+        columns = metadata["_columns_df"]
+        if columns is not None:
+            columns.index = ids.take(columns.index.to_numpy())
+
+        adata, table_name, table_names = viewer_model._get_table_data(sdata, name)
+        attrs = sdata.tables[table_name].uns["spatialdata_attrs"] if table_name is not None else {}
+        metadata.update(
+            adata=adata,
+            table_names=table_names if table_name is not None else None,
+            region_key=attrs.get("region_key"),
+            instance_key=attrs.get("instance_key"),
+        )
+        return layer
+
+    viewer_model.get_sdata_shapes = load_with_original_ids
+
+
 def _add_spatialdata_layers(viewer, sdata, target_cs="aligned"):
     """
     Load every SpatialData element into the viewer via napari-spatialdata.
@@ -192,6 +236,17 @@ def _add_spatialdata_layers(viewer, sdata, target_cs="aligned"):
     from napari_spatialdata import Interactive
 
     interactive = Interactive(sdata, headless=True)
+
+    widget = getattr(interactive, "_sdata_widget", None)
+    viewer_model = getattr(widget, "viewer_model", None)
+    if viewer_model is not None:
+        _allow_string_shape_ids(viewer_model)
+    if sys.platform == "darwin":
+        # The layer loader can exhaust macOS's default QThread stack when
+        # napari first compiles polygon routines with Numba/LLVM.
+        worker = getattr(widget, "worker_thread", None)
+        if worker is not None:
+            worker.setStackSize(max(worker.stackSize(), 8 * 1024 * 1024))
 
     for element_type in ("images", "labels", "shapes", "points"):
         container = getattr(sdata, element_type, {})
@@ -325,16 +380,15 @@ def _find_shapes_layer(viewer, shapes_name: str):
     """Match a napari Shapes layer by element name (handles napari-spatialdata suffixes)."""
     from napari.layers import Shapes
 
-    for lyr in viewer.layers:
-        if not isinstance(lyr, Shapes):
-            continue
-        n = lyr.name
-        if (n == shapes_name
-                or n.startswith(shapes_name + " [")
-                or n.startswith(shapes_name + ":")
-                or shapes_name in n):
-            return lyr
-    return None
+    matches = [
+        layer for layer in viewer.layers
+        if isinstance(layer, Shapes)
+        and (layer.metadata.get("name") == shapes_name
+             or layer.name == shapes_name
+             or layer.name.startswith((shapes_name + " [", shapes_name + ":")))
+    ]
+    return next((layer for layer in matches if layer.name == shapes_name),
+                matches[0] if matches else None)
 
 
 def _is_obs_categorical(adata, col: str) -> bool:
@@ -444,15 +498,40 @@ def _categorical_cycle_colors(colormap: str, n: int) -> np.ndarray:
     return base
 
 
-def _apply_shapes_colormap(layer, colormap: str, categorical: bool, n_categories: int = 0):
+def _continuous_shape_rgba(values, colormap: str, vmin: float, vmax: float):
+    """Convert numeric per-shape values to explicit RGBA colors."""
+    values = np.asarray(values, dtype=np.float32).reshape(-1)
+    finite = np.isfinite(values)
+    rgba = np.zeros((len(values), 4), dtype=np.float32)
+    if not finite.any():
+        return rgba
+    span = vmax - vmin
+    if span <= 0:
+        span = max(abs(vmin) * 2e-6, 2e-6)
+    scaled = np.clip((values[finite] - vmin) / span, 0.0, 1.0)
+    rgba[finite] = np.asarray(plt.get_cmap(colormap)(scaled), dtype=np.float32)
+    return rgba
+
+
+def _apply_shapes_colormap(
+    layer, colormap: str, categorical: bool, n_categories: int = 0,
+    vmin: Optional[float] = None, vmax: Optional[float] = None,
+):
     """Apply colormap / color-cycle to an already-mapped shapes layer and refresh."""
     if categorical:
         n = max(n_categories, 1)
         layer.face_color_cycle = _categorical_cycle_colors(colormap, n)
         layer.face_color_mode = "cycle"
     else:
-        layer.face_colormap = colormap
-        layer.face_color_mode = "colormap"
+        values = np.asarray(layer.properties[GOATPY_VIZ_KEY], dtype=np.float32)
+        finite = values[np.isfinite(values)]
+        if not len(finite):
+            return
+        if vmin is None or vmax is None:
+            vmin, vmax = map(float, np.percentile(finite, [1, 99]))
+        rgba = _continuous_shape_rgba(values, colormap, vmin, vmax)
+        _apply_direct_shapes_colors(layer, rgba)
+        return
     layer.refresh_colors(update_color_mapping=True)
     layer.refresh()
 
@@ -510,6 +589,30 @@ def _draw_spatial_legend(
     canvas.draw()
 
 
+def _table_shape_series(sdata, adata, shapes_name, values):
+    """Index region values by shape ID, keeping unmeasured shapes available."""
+    attrs = adata.uns.get("spatialdata_attrs", {})
+    region_key = attrs.get("region_key")
+    instance_key = attrs.get("instance_key")
+    if region_key not in adata.obs or instance_key not in adata.obs:
+        return None
+    mask = adata.obs[region_key].eq(shapes_name).to_numpy()
+    ids = adata.obs.loc[mask, instance_key].astype(str)
+    if ids.empty or not ids.is_unique:
+        return None
+    if isinstance(values, pd.Series):
+        values = values.array
+    return pd.Series(values[mask], index=ids).reindex(
+        sdata.shapes[shapes_name].index.astype(str)
+    )
+
+
+def _matrix_values(matrix):
+    if hasattr(matrix, "toarray"):
+        matrix = matrix.toarray()
+    return np.asarray(matrix, dtype=np.float32)
+
+
 def _render_values_on_shapes(
     viewer,
     values,
@@ -517,6 +620,8 @@ def _render_values_on_shapes(
     categorical: bool,
     label: str,
     shapes_name: str = "pixels",
+    *,
+    match_shape_ids: bool = False,
 ) -> Optional[dict]:
     """
     Colour a shapes layer by per-instance values.
@@ -532,6 +637,12 @@ def _render_values_on_shapes(
         )
         return None
 
+    if match_shape_ids:
+        ids = layer.metadata.get("indices")
+        if ids is not None:
+            values = values.copy(deep=False)
+            values.index = values.index.astype(str)
+            values = values.reindex(pd.Index(ids).astype(str))
     values = np.asarray(values).ravel()
     if len(layer.data) != len(values):
         show_info(
@@ -546,41 +657,58 @@ def _render_values_on_shapes(
         n_categories = len(categories)
         vmin = vmax = None
     else:
-        props = pd.to_numeric(values, errors="coerce").astype(np.float32)
+        # Napari expects row-aligned property arrays. The ID-based alignment
+        # can produce a pandas Series, so normalize continuous values to a
+        # plain numeric ndarray before assigning the Shapes properties.
+        props = np.asarray(
+            pd.to_numeric(values, errors="coerce"), dtype=np.float32
+        ).reshape(-1)
         categories = None
         n_categories = 0
         valid = props[np.isfinite(props)]
-        if len(valid):
-            vmin = float(np.percentile(valid, 1))
-            vmax = float(np.percentile(valid, 99))
-        else:
-            vmin, vmax = 0.0, 1.0
+        if not len(valid):
+            show_info(
+                f"Cannot color '{shapes_name}' by '{label}': no finite numeric "
+                f"values matched its {len(layer.data)} shapes "
+                f"(property dtype {props.dtype}; check table-to-shape IDs)."
+            )
+            return None
+        vmin = float(np.percentile(valid, 1))
+        vmax = float(np.percentile(valid, 99))
+        if vmin == vmax:
+            delta = max(abs(vmin) * 1e-6, 1e-6)
+            vmin -= delta
+            vmax += delta
 
-    # Single internal property key avoids stale napari color-cycle / colormap caches.
+    # Keep the row-aligned values as a layer property for inspection. Napari's
+    # Shapes colormap mapping returns fully transparent colors for this numeric
+    # property in the installed stack, so continuous values are converted to
+    # explicit RGBA below instead of relying on its property mapper.
     layer.properties = {GOATPY_VIZ_KEY: props}
     layer.opacity = 0.75
-
-    # Set colormapping parameters first, before assigning the face_color property
     if categorical:
-        layer.face_color_mode = "cycle"
+        layer.face_color = GOATPY_VIZ_KEY
         layer.face_color_cycle = _categorical_cycle_colors(colormap, n_categories)
-        layer.face_contrast_limits = None
     else:
-        layer.face_color_mode = "colormap"
-        layer.face_colormap = colormap
-        layer.face_contrast_limits = (vmin, vmax)
-
-    # Now assign the property name for coloring
-    layer.face_color = GOATPY_VIZ_KEY
+        rgba = _continuous_shape_rgba(props, colormap, vmin, vmax)
+        _apply_direct_shapes_colors(layer, rgba)
     
     # Ensure edge color doesn't obscure the face coloring
     layer.edge_color = "transparent"
     layer.edge_width = 0.0
     
-    layer.refresh_colors(update_color_mapping=True)
     layer.refresh()
 
-    show_info(f"Layer updated: {label}")
+    if categorical:
+        show_info(f"Layer updated: {label} ({len(props)} shapes, categorical)")
+    else:
+        rendered = np.asarray(layer.face_color)
+        opaque = int(np.count_nonzero(rendered[:, 3] > 0)) if rendered.ndim == 2 and rendered.shape[1] == 4 else 0
+        show_info(
+            f"Layer updated: {label} — {int(np.isfinite(props).sum())}/{len(props)} "
+            f"finite values, range {float(valid.min()):.4g}–{float(valid.max()):.4g}; "
+            f"{opaque}/{len(props)} shapes have visible face colors."
+        )
     return {
         "categorical": categorical,
         "colormap": colormap,
@@ -677,6 +805,15 @@ def _display_unregistered_ion_image_on_shapes(
     return state
 
 
+def _glycan_plot_label(label, mz):
+    """Show one mass, with the glycan name when available."""
+    mass = f"{mz:.2f}"
+    name = re.sub(r"(?:\s*\([0-9.]+\))+$", "", str(label)).strip()
+    if not name or _looks_numeric(name.lower().removeprefix("m/z ").strip()):
+        return f"m/z {mass}"
+    return f"{name} ({mass})"
+
+
 def _render_glycan_on_viewer(
     viewer,
     sdata,
@@ -694,10 +831,16 @@ def _render_glycan_on_viewer(
         show_info(f"Peak {peak_mz:.2f} not found")
         return
 
-    values = np.asarray(adata.X[:, idx]).astype(np.float32).ravel()
+    values = _matrix_values(adata.X[:, idx]).ravel()
+    linked = None
+    if shapes_name in sdata.shapes:
+        linked = _table_shape_series(sdata, adata, shapes_name, values)
+        if linked is None and "spatialdata_attrs" in adata.uns:
+            show_info(f"No unique table-to-shape IDs for '{shapes_name}'.")
+            return None
     return _render_values_on_shapes(
-        viewer, values, colormap, False,
-        f"{label} ({peak_mz:.2f})", shapes_name,
+        viewer, linked if linked is not None else values, colormap, False,
+        _glycan_plot_label(label, peak_mz), shapes_name, match_shape_ids=linked is not None,
     )
 
 
@@ -1783,6 +1926,7 @@ class AnalysisSidebar(QWidget):
         self.viewer = viewer
         self.glycan_df = glycan_df
         self.table_name = table_name
+        self.pixel_table_name = table_name
 
         self.hmap_custom_indices: Optional[list[int]] = None
         self._last_glycan_render: Optional[dict] = None
@@ -1803,7 +1947,11 @@ class AnalysisSidebar(QWidget):
         if layer is None:
             return
         try:
-            _apply_shapes_colormap(layer, cmap_name, categorical=False)
+            _apply_shapes_colormap(
+                layer, cmap_name, categorical=False,
+                vmin=self._last_glycan_render.get("vmin"),
+                vmax=self._last_glycan_render.get("vmax"),
+            )
             self._last_glycan_render["colormap"] = cmap_name
             self._draw_glycan_legend()
         except Exception as e:
@@ -1924,8 +2072,7 @@ class AnalysisSidebar(QWidget):
     def _adata(self):
         return self.sdata.tables[self.table_name]
 
-    def _get_peak_index(self, peak_mz: float) -> Optional[int]:
-        adata = self._adata()
+    def _get_peak_index(self, peak_mz: float, adata) -> Optional[int]:
         try:
             var_mzs = _resolve_mz_array(adata)
             idx = int(np.argmin(np.abs(var_mzs - peak_mz)))
@@ -1958,6 +2105,66 @@ class AnalysisSidebar(QWidget):
         self.tabs.addTab(self._build_nomenclature_tab(), "Nomenclature")   # ← new
         self.tabs.addTab(self._build_stats_tab(),    "Stats")
 
+    def _table_shapes(self, table):
+        regions = table.uns.get("spatialdata_attrs", {}).get("region", [])
+        if isinstance(regions, str):
+            regions = [regions]
+        return [name for name in regions if name in self.sdata.shapes]
+
+    def _add_table_selector(self, layout):
+        combo = QComboBox()
+        combo.addItem(self.table_name)
+        for name, table in self.sdata.tables.items():
+            if name != self.table_name and self._table_shapes(table):
+                combo.addItem(name)
+        if combo.count() > 1:
+            row = QHBoxLayout()
+            row.addWidget(QLabel("Table:"))
+            row.addWidget(combo, 1)
+            layout.addLayout(row)
+        else:
+            combo.hide()
+        return combo
+
+    def _glycan_options(self, table_name):
+        if table_name == self.table_name:
+            return list(zip(self.peaks, self.glycan_names))
+        adata = self.sdata.tables[table_name]
+        labels = _resolve_var_display_labels(adata)
+        masses = _resolve_mz_array(adata)
+        return sorted((mz, _glycan_plot_label(label, mz)) for mz, label in zip(masses, labels))
+
+    def _populate_panel_glycans(self, combo, table_name):
+        current = combo.currentData()
+        combo.clear()
+        for mz, label in self._glycan_options(table_name):
+            combo.addItem(label, float(mz))
+        index = combo.findData(current)
+        if index >= 0:
+            combo.setCurrentIndex(index)
+
+    def _on_glycan_table_change(self, name):
+        self._populate_panel_glycans(self.glycan_search, name)
+        self._populate_obs_categoricals(self.cluster_col_combo, self.sdata.tables[name])
+        self._last_glycan_render = None
+        for canvas in (self.glycan_canvas, self.glycan_legend_canvas):
+            canvas.fig.clear()
+            canvas.draw_idle()
+
+    def _on_umap_table_change(self, name):
+        adata = self.sdata.tables[name]
+        self._populate_obs_columns(self.umap_meta_col, adata)
+        self._populate_panel_glycans(self.umap_glycan_combo, name)
+        self._populate_obsm(self.umap_embedding_combo, adata)
+        self.umap_canvas.fig.clear()
+        self.umap_canvas.draw_idle()
+
+    def _on_heatmap_table_change(self, name):
+        self._populate_obs_categoricals(self.hmap_group_col, self.sdata.tables[name])
+        self._clear_glycan_selection()
+        self.hmap_canvas.fig.clear()
+        self.hmap_canvas.draw_idle()
+
     # ── Glycan tab ────────────────────────────────────────────────────────
 
     def _build_glycan_tab(self) -> QWidget:
@@ -1969,11 +2176,12 @@ class AnalysisSidebar(QWidget):
         # Selector
         sel_grp = QGroupBox("Select Glycan / m/z")
         sel_layout = QVBoxLayout(sel_grp)
+        self.glycan_table_combo = self._add_table_selector(sel_layout)
 
         self.glycan_search = QComboBox()
         self.glycan_search.setEditable(True)
         self.glycan_search.setInsertPolicy(QComboBox.NoInsert)
-        self.glycan_search.addItems(self.glycan_names)
+        self._populate_panel_glycans(self.glycan_search, self.table_name)
         self.glycan_search.setCurrentIndex(0)
         sel_layout.addWidget(self.glycan_search)
 
@@ -1993,7 +2201,7 @@ class AnalysisSidebar(QWidget):
 
         sel_layout.addWidget(show_btn)
 
-        note = QLabel("Ion map is added as a napari layer over the H&E image.")
+        note = QLabel("Colours the pixel or cell shapes linked to the selected table.")
         note.setStyleSheet(f"color: {PALETTE['text_dim']}; font-size: 9px;")
         note.setWordWrap(True)
         sel_layout.addWidget(note)
@@ -2033,12 +2241,13 @@ class AnalysisSidebar(QWidget):
 
         self.glycan_canvas = MplCanvas(w, width=4.5, height=3.8, dpi=90)
         layout.addWidget(self.glycan_canvas)
+        self.glycan_table_combo.currentTextChanged.connect(self._on_glycan_table_change)
 
         return w
 
-    def _populate_obs_categoricals(self, combo: QComboBox):
+    def _populate_obs_categoricals(self, combo: QComboBox, adata=None):
         try:
-            obs = self._adata().obs
+            obs = (self._adata() if adata is None else adata).obs
             cats = [c for c in obs.columns
                     if obs[c].dtype.name == "category" or
                     c in ("GPCA_clusters", "leiden", "batch", "annotation")]
@@ -2047,9 +2256,9 @@ class AnalysisSidebar(QWidget):
         except Exception:
             combo.addItems(["(none)"])
 
-    def _populate_obs_columns(self, combo: QComboBox):
+    def _populate_obs_columns(self, combo: QComboBox, adata=None):
         try:
-            cols = list(self._adata().obs.columns)
+            cols = list((self._adata() if adata is None else adata).obs.columns)
             combo.clear()
             combo.addItems(cols if cols else ["(none)"])
         except Exception:
@@ -2150,10 +2359,20 @@ class AnalysisSidebar(QWidget):
         self.meta_cmap_combo.setCurrentIndex(idx if idx >= 0 else 0)
         self.meta_cmap_combo.blockSignals(False)
 
+    def _metadata_tables(self, shapes_name):
+        for table in self.sdata.tables.values():
+            if shapes_name in self._table_shapes(table):
+                yield table
+
     def _get_metadata_series(self, shapes_name: str, col: str):
-        if shapes_name == "pixels":
-            adata = self._adata()
-            return adata.obs[col] if col in adata.obs.columns else None
+        for adata in self._metadata_tables(shapes_name):
+            if col in adata.obs:
+                values = _table_shape_series(self.sdata, adata, shapes_name, adata.obs[col])
+                if values is not None:
+                    return values
+        adata = self._adata()
+        if not self._table_shapes(adata) and shapes_name == "pixels" and col in adata.obs:
+            return adata.obs[col]
         if shapes_name not in self.sdata.shapes:
             return None
         data = _shape_to_dataframe(self.sdata.shapes[shapes_name])
@@ -2170,14 +2389,16 @@ class AnalysisSidebar(QWidget):
         return series
 
     def _get_shape_metadata_columns(self, shapes_name: str) -> list[str]:
-        if shapes_name == "pixels":
-            return list(self._adata().obs.columns)
-        if shapes_name not in self.sdata.shapes:
-            return []
-        data = _shape_to_dataframe(self.sdata.shapes[shapes_name])
-        if data is None:
-            return []
-        return [c for c in data.columns if c != "geometry"]
+        adata = self._adata()
+        columns = list(dict.fromkeys(
+            col for table in self._metadata_tables(shapes_name) for col in table.obs.columns
+        ))
+        if not columns and shapes_name == "pixels" and not self._table_shapes(adata):
+            columns = list(adata.obs.columns)
+        data = _shape_to_dataframe(self.sdata.shapes.get(shapes_name))
+        if data is not None:
+            columns.extend(c for c in data.columns if c != "geometry" and c not in columns)
+        return columns
 
     def _populate_meta_columns(self, combo: QComboBox, shapes_name: str):
         combo.blockSignals(True)
@@ -2204,6 +2425,8 @@ class AnalysisSidebar(QWidget):
                 layer, cmap_name,
                 categorical=self._last_meta_render["categorical"],
                 n_categories=n_cat,
+                vmin=self._last_meta_render.get("vmin"),
+                vmax=self._last_meta_render.get("vmax"),
             )
             self._last_meta_render["colormap"] = cmap_name
             self._draw_meta_legend()
@@ -2222,52 +2445,59 @@ class AnalysisSidebar(QWidget):
             show_info(f"Column '{col}' not found for shapes layer '{shapes_name}'.")
             return
 
-        values = series.values
         is_cat = _safe_is_series_categorical(series)
         cmap = self.meta_cmap_combo.currentText()
         state = _render_values_on_shapes(
-            self.viewer, values, cmap, is_cat,
+            self.viewer, series, cmap, is_cat,
             col, shapes_name,
+            match_shape_ids=shapes_name in self.sdata.shapes and (
+                any(col in table.obs for table in self._metadata_tables(shapes_name))
+                or not (shapes_name == "pixels" and col in self._adata().obs)
+            ),
         )
         if state is not None:
             self._last_meta_render = state
             self._draw_meta_legend()
 
     def _on_glycan_show(self):
-        idx = self.glycan_search.currentIndex()
-        if idx < 0 or idx >= len(self.peaks):
+        peak = self.glycan_search.currentData()
+        if peak is None:
             return
-        pk = self.peaks[idx]
-        label = self.glycan_names[idx]
-        self._render_on_viewer(pk, label)
-        self.glycan_selected.emit(pk, label)
+        label = self.glycan_search.currentText()
+        self._render_on_viewer(peak, label)
+        if self.glycan_table_combo.currentText() == self.pixel_table_name:
+            self.glycan_selected.emit(peak, label)
 
     def _on_dist_plot(self):
-        idx = self.glycan_search.currentIndex()
-        if idx < 0 or idx >= len(self.peaks):
-            return
-        pk = self.peaks[idx]
-        label = self.glycan_names[idx]
-        self._draw_distribution(pk, label)
+        peak = self.glycan_search.currentData()
+        if peak is not None:
+            self._draw_distribution(peak, self.glycan_search.currentText())
 
     def _render_on_viewer(self, peak_mz: float, label: str):
-        state = _render_glycan_on_viewer(
-            self.viewer, self.sdata, peak_mz, label, self.table_name,
-            colormap=self.ion_cmap_combo.currentText(),
-        )
-        if state is not None:
+        table_name = self.glycan_table_combo.currentText()
+        regions = self._table_shapes(self.sdata.tables[table_name]) or ["pixels"]
+        self._last_glycan_render = None
+        for shapes_name in regions:
+            state = _render_glycan_on_viewer(
+                self.viewer, self.sdata, peak_mz, label, table_name,
+                shapes_name=shapes_name, colormap=self.ion_cmap_combo.currentText(),
+            )
+            if state is None:
+                continue
             self._last_glycan_render = state
+            layer = _find_shapes_layer(self.viewer, shapes_name)
+            layer.visible = True
+        if self._last_glycan_render is not None:
             self._draw_glycan_legend()
 
     def _draw_distribution(self, peak_mz: float, label: str):
-        col_idx = self._get_peak_index(peak_mz)
+        adata = self.sdata.tables[self.glycan_table_combo.currentText()]
+        col_idx = self._get_peak_index(peak_mz, adata)
         if col_idx is None:
             show_info(f"Peak {peak_mz:.2f} not found.")
             return
 
-        adata = self._adata()
-        X = np.asarray(adata.X, dtype=np.float32)
-        values = X[:, col_idx]
+        values = _matrix_values(adata.X[:, col_idx]).ravel()
         short = label.split("(")[0].strip()[:28]
         cluster_col = self.cluster_col_combo.currentText()
         plot_type = self.glycan_plot_type.currentText()
@@ -2280,7 +2510,7 @@ class AnalysisSidebar(QWidget):
             ax.hist(values[values > 0], bins=50,
                     color=PALETTE["accent"], edgecolor="none", alpha=0.8)
             ax.set_xlabel("Intensity", fontsize=8)
-            ax.set_ylabel("# Pixels", fontsize=8)
+            ax.set_ylabel("Observations", fontsize=8)
             ax.set_title(short, fontsize=9)
         else:
             self._plot_by_cluster(
@@ -2330,7 +2560,7 @@ class AnalysisSidebar(QWidget):
         the raw imzML and render them on the 'pixels' Shapes layer, exactly
         like the curated glycan ion maps (guarantees H&E alignment)."""
         try:
-            path = self.sdata.tables[self.table_name].uns.get("maldi_path")
+            path = self.sdata.tables[self.pixel_table_name].uns.get("maldi_path")
         except Exception:
             path = None
 
@@ -2341,7 +2571,7 @@ class AnalysisSidebar(QWidget):
         label = f"m/z {mz:.4f}"
         state = _display_unregistered_ion_image_on_shapes(
             self.viewer, self.sdata, path, mz, tol,
-            label=label, table_name=self.table_name,
+            label=label, table_name=self.pixel_table_name,
             colormap=self.ion_cmap_combo.currentText(),
         )
         if state is not None:
@@ -2353,8 +2583,8 @@ class AnalysisSidebar(QWidget):
     def select_peak_from_spectrum(self, mz: float, label: str):
         """Called when the user clicks a peak in the spectrum widget."""
         # Update combo box to match if possible
-        for i, pk in enumerate(self.peaks):
-            if abs(pk - mz) < 0.5:
+        for i in range(self.glycan_search.count()):
+            if abs(self.glycan_search.itemData(i) - mz) < 0.5:
                 self.glycan_search.setCurrentIndex(i)
                 break
         self._render_on_viewer(mz, label)
@@ -2368,6 +2598,7 @@ class AnalysisSidebar(QWidget):
 
         col_grp = QGroupBox("Colour By")
         col_layout = QVBoxLayout(col_grp)
+        self.umap_table_combo = self._add_table_selector(col_layout)
         self.umap_color_type = QComboBox()
         self.umap_color_type.addItems(["Metadata column", "Glycan intensity"])
         self.umap_color_type.currentTextChanged.connect(self._toggle_umap_controls)
@@ -2379,7 +2610,7 @@ class AnalysisSidebar(QWidget):
         col_layout.addWidget(self.umap_meta_col)
 
         self.umap_glycan_combo = QComboBox()
-        self.umap_glycan_combo.addItems(self.glycan_names)
+        self._populate_panel_glycans(self.umap_glycan_combo, self.table_name)
         self.umap_glycan_combo.setVisible(False)
         col_layout.addWidget(self.umap_glycan_combo)
 
@@ -2409,6 +2640,7 @@ class AnalysisSidebar(QWidget):
 
         # Initialise colormap list for the starting metadata selection.
         self._on_umap_meta_col_changed(self.umap_meta_col.currentText())
+        self.umap_table_combo.currentTextChanged.connect(self._on_umap_table_change)
         return w
 
     def _toggle_umap_controls(self, text):
@@ -2428,7 +2660,7 @@ class AnalysisSidebar(QWidget):
     def _on_umap_meta_col_changed(self, col: str):
         if col == "(none)":
             return
-        adata = self._adata()
+        adata = self.sdata.tables[self.umap_table_combo.currentText()]
         if col not in adata.obs.columns:
             return
         is_cat = _is_obs_categorical(adata, col)
@@ -2440,18 +2672,24 @@ class AnalysisSidebar(QWidget):
             self.umap_cmap_combo.setCurrentText(current)
         self.umap_cmap_combo.blockSignals(False)
 
-    def _populate_obsm(self, combo: QComboBox):
+    def _populate_obsm(self, combo: QComboBox, adata=None):
+        combo.clear()
         try:
-            keys = list(self._adata().obsm.keys())
+            keys = [
+                key for key in (self._adata() if adata is None else adata).obsm
+                if key not in {"pixel_weights", "pixel_overlap_area"}
+            ]
             combo.addItems(keys if keys else ["(none)"])
+            if "X_umap" in keys:
+                combo.setCurrentText("X_umap")
         except Exception:
             combo.addItems(["(none)"])
 
     def _draw_umap(self):
-        adata = self._adata()
+        adata = self.sdata.tables[self.umap_table_combo.currentText()]
         emb_key = self.umap_embedding_combo.currentText()
         if emb_key == "(none)" or emb_key not in adata.obsm:
-            show_info("No embedding found. Run graphpca_spatialdata() first.")
+            show_info("No embedding found in the selected table. Compute PCA or UMAP first.")
             return
         emb = adata.obsm[emb_key]
         if emb.shape[1] == 2:
@@ -2497,19 +2735,18 @@ class AnalysisSidebar(QWidget):
                 ax.scatter(coords[:, 0], coords[:, 1], s=1, alpha=0.4,
                            color=PALETTE["accent"], rasterized=True)
         else:
-            idx_g = self.umap_glycan_combo.currentIndex()
-            if idx_g < len(self.peaks):
-                pk = self.peaks[idx_g]
-                col_idx = self._get_peak_index(pk)
+            pk = self.umap_glycan_combo.currentData()
+            if pk is not None:
+                col_idx = self._get_peak_index(pk, adata)
                 if col_idx is not None:
-                    v = np.asarray(adata.X, dtype=np.float32)[:, col_idx]
+                    v = _matrix_values(adata.X[:, col_idx]).ravel()
                     sc = ax.scatter(coords[:, 0], coords[:, 1], c=v, cmap="inferno",
                                     s=1, alpha=0.6,
                                     vmin=np.percentile(v, 1), vmax=np.percentile(v, 99),
                                     rasterized=True)
                     self.umap_canvas.fig.colorbar(sc, ax=ax, shrink=0.8, pad=0.01)
                     ax.set_title(
-                        f"UMAP — {self.glycan_names[idx_g].split('(')[0][:20]}", fontsize=8.5
+                        f"UMAP — {self.umap_glycan_combo.currentText()}", fontsize=8.5
                     )
         ax.set_xlabel("UMAP 1", fontsize=8)
         ax.set_ylabel("UMAP 2", fontsize=8)
@@ -2525,6 +2762,7 @@ class AnalysisSidebar(QWidget):
 
         ctrl_grp = QGroupBox("Options")
         ctrl_layout = QVBoxLayout(ctrl_grp)
+        self.hmap_table_combo = self._add_table_selector(ctrl_layout)
 
         r1 = QHBoxLayout()
         r1.addWidget(QLabel("Group by:"))
@@ -2568,6 +2806,7 @@ class AnalysisSidebar(QWidget):
         layout.addWidget(plot_btn)
         self.hmap_canvas = MplCanvas(w, width=4.5, height=5.5, dpi=90)
         layout.addWidget(self.hmap_canvas)
+        self.hmap_table_combo.currentTextChanged.connect(self._on_heatmap_table_change)
         return w
 
 
@@ -2720,17 +2959,8 @@ class AnalysisSidebar(QWidget):
         show_info("Glycan names saved.")
 
     def _refresh_glycan_name_combos(self):
-        for combo in (getattr(self, "glycan_search", None),
-                      getattr(self, "umap_glycan_combo", None)):
-            if combo is None:
-                continue
-            current = combo.currentIndex()
-            combo.blockSignals(True)
-            combo.clear()
-            combo.addItems(self.glycan_names)
-            if 0 <= current < combo.count():
-                combo.setCurrentIndex(current)
-            combo.blockSignals(False)
+        self._populate_panel_glycans(self.glycan_search, self.glycan_table_combo.currentText())
+        self._populate_panel_glycans(self.umap_glycan_combo, self.umap_table_combo.currentText())
 
     def _on_show_nomenclature_on_spectra(self):
         tol = self.nomenclature_tol_spin.value()
@@ -2765,14 +2995,17 @@ class AnalysisSidebar(QWidget):
 
 
     def _open_glycan_selection(self):
-        dlg = GlycanSelectionDialog(
-            self.glycan_names, self.peaks, self.label_to_mz, parent=self,
-        )
+        options = self._glycan_options(self.hmap_table_combo.currentText())
+        if not options:
+            show_info("The selected table has no features.")
+            return
+        peaks, names = map(list, zip(*options))
+        dlg = GlycanSelectionDialog(names, peaks, dict(zip(names, peaks)), parent=self)
         if dlg.exec_() == QDialog.Accepted:
             self.hmap_custom_indices = dlg.selected_indices
             n = len(self.hmap_custom_indices)
             preview = ", ".join(
-                self.glycan_names[i].split("(")[0].strip()[:16]
+                names[i].split("(")[0].strip()[:16]
                 for i in self.hmap_custom_indices[:4]
             )
             suffix = f" … +{n - 4} more" if n > 4 else ""
@@ -2785,7 +3018,7 @@ class AnalysisSidebar(QWidget):
         self.hmap_glycan_lbl.setStyleSheet(f"color: {PALETTE['text_dim']}; font-size: 9px;")
 
     def _draw_heatmap(self):
-        adata = self._adata()
+        adata = self.sdata.tables[self.hmap_table_combo.currentText()]
         group_col = self.hmap_group_col.currentText()
         top_n = self.hmap_topn.value()
         norm = self.hmap_norm_combo.currentText()
@@ -2794,10 +3027,14 @@ class AnalysisSidebar(QWidget):
             show_info("Select a valid grouping column first.")
             return
 
-        X = np.asarray(adata.X, dtype=np.float32)
+        if not adata.n_vars or not adata.n_obs:
+            show_info("The selected table has no intensity data.")
+            return
         labels = adata.obs[group_col].astype(str).values
         groups = sorted(set(labels))
-        means = np.array([X[labels == g].mean(axis=0) for g in groups])
+        means = np.stack([
+            _matrix_values(adata.X[labels == g].mean(axis=0)).ravel() for g in groups
+        ])
 
         if self.hmap_custom_indices:
             col_idx = self._resolve_heatmap_column_indices(adata)
@@ -2838,11 +3075,12 @@ class AnalysisSidebar(QWidget):
 
     def _resolve_heatmap_column_indices(self, adata) -> list[int]:
         """Map selected peak indices to adata column indices."""
+        options = self._glycan_options(self.hmap_table_combo.currentText())
         col_indices: list[int] = []
         for peak_i in self.hmap_custom_indices or []:
-            if peak_i < 0 or peak_i >= len(self.peaks):
+            if peak_i < 0 or peak_i >= len(options):
                 continue
-            col_idx = self._get_peak_index(self.peaks[peak_i])
+            col_idx = self._get_peak_index(options[peak_i][0], adata)
             if col_idx is not None:
                 col_indices.append(col_idx)
         if not col_indices:
@@ -3580,7 +3818,7 @@ class AnalysisSidebar(QWidget):
         return w
 
     def _draw_stats(self):
-        adata = self._adata()
+        adata = self.sdata.tables[self.pixel_table_name]
         X = np.asarray(adata.X, dtype=np.float32)
         self.stats_canvas.fig.clear()
         axes = self.stats_canvas.fig.subplots(2, 2)
