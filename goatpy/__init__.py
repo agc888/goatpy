@@ -2,11 +2,14 @@
 goatpy — spatial data utilities for MALDI & pseudo-image generation.
 """
 
-from .io import glyco_spatialdata, ihc_spatialdata
+from importlib.metadata import PackageNotFoundError as _PackageNotFoundError
+from importlib.metadata import version as _version
+
+from .io import glyco_spatialdata, ihc_spatialdata, load_maldi
 from .pseudo_image import Add_Pseudo_Image
 from .landmark_alignment import align_image_using_landmarks, launch_landmark_gui
 from .graphpca_mod import graphpca_spatialdata, kneighbors_graph_spatial, get_kmean_clusters
-from .auto_align import load_and_align
+from .auto_align import align_spatialdata, load_and_align
 from .preprocessing import normalize_spatialdata
 from .he_image import he_spatialdata, add_annotations
 from .annotation import annotations_to_pixels
@@ -31,6 +34,8 @@ __all__ = [
     "align_image_using_landmarks",
     "launch_landmark_gui",
     "load_and_align",
+    "load_maldi",
+    "align_spatialdata",
     "normalize_spatialdata",
     "add_annotations",
     "filter_spatialdata",
@@ -64,4 +69,7 @@ __all__ = [
     "extract_channel_intensity"
 ]
 
-__version__ = "0.1.0"
+try:
+    __version__ = _version("goatpy")
+except _PackageNotFoundError:
+    __version__ = "0+unknown"

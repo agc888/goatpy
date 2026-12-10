@@ -1,52 +1,22 @@
-"""
-batch_correction.py
-===================
+"""Batch correction for MALDI SpatialData objects.
 
-Batch correction for MALDI SpatialData objects.
+Normalise the data before applying batch correction. Harmony corrects
+PCA embeddings and stores them in ``adata.obsm["X_pca_harmony"]``.
+ComBat applies correction directly to the intensity matrix ``adata.X``.
 
-Supports two methods:
+Examples
+--------
+Merge while correcting the batches::
 
-* Harmony
-    Operates on a PCA embedding.
-    Corrected embeddings are stored in:
+    merged = batch_correction(
+        sdatas=[sdata1, sdata2],
+        batch_names=["A", "B"],
+        method="harmony",
+    )
 
-        adata.obsm["X_pca_harmony"]
+Correct an already merged object::
 
-    The raw intensity matrix (adata.X) is NOT modified.
-
-* ComBat
-    Operates directly on adata.X.
-    Corrected intensities overwrite:
-
-        adata.X
-
-
----------------------------------------------------------------------------
-IMPORTANT
----------------------------------------------------------------------------
-
-This function assumes the data has already been normalised
-(e.g. TIC or RMS normalisation).
-
-Applying batch correction to raw counts will produce misleading results.
-
-
----------------------------------------------------------------------------
-USAGE
----------------------------------------------------------------------------
-
-# Option 1 — merge inside batch_correction
-merged = batch_correction(
-    sdatas=[sdata1, sdata2],
-    batch_names=["A", "B"],
-    method="harmony",
-)
-
-# Option 2 — use an already merged object
-merged = batch_correction(
-    pre_merged=merged_sdata,
-    method="combat",
-)
+    merged = batch_correction(pre_merged=merged_sdata, method="combat")
 
 """
 

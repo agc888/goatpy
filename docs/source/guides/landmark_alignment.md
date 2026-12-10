@@ -8,7 +8,8 @@ interactive napari GUI for manual landmark-based alignment.
 ```python
 import goatpy as gp
 
-maldi_sdata = gp.load_and_align("sample.imzML", "sample.svs")
+maldi_sdata = gp.load_maldi("sample.imzML")
+maldi_sdata = gp.Add_Pseudo_Image(maldi_sdata, "MPI", is_continous=True)
 he_sdata    = gp.he_spatialdata("sample.svs")
 
 viewer, widget = gp.launch_landmark_gui(

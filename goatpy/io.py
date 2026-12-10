@@ -11,6 +11,7 @@ import warnings
 from pyimzml.ImzMLParser import ImzMLParser, getionimage
 from joblib import Parallel, delayed
 from functools import partial
+from pathlib import Path
 
 from shapely.geometry import box
 from anndata import AnnData
@@ -117,7 +118,206 @@ def rd_peaks_from_package():
     return data
 
 
+def _maldi_pixel_size(metadata):
+    for key in ("pixel size (x)", "pixel size x", "pixel size"):
+        value = metadata.get(key)
+        try:
+            value = float(value)
+        except (TypeError, ValueError):
+            continue
+        if np.isfinite(value) and value > 0:
+            return value
+    return None
+
+
+def _source_signature(path):
+    stat = path.stat()
+    return {"path": str(path), "size": stat.st_size, "mtime_ns": stat.st_mtime_ns}
+
+
+def _extract_maldi_cache(source, ibd, destination, peaks, tol, chunk_pixels, sources):
+    """Extract all requested windows with one read of each acquired spectrum."""
+    import zarr
+
+    with ibd.open("rb") as binary:
+        parser = ImzMLParser(str(source), ibd_file=binary)
+        if not parser.coordinates:
+            raise ValueError(f"No spectra found in {source}")
+        coords = np.asarray(parser.coordinates, dtype=np.int64)[:, :2] - 1
+        if np.any(coords < 0):
+            raise ValueError("Expected 1-based imzML coordinates")
+
+        n_pixels = len(coords)
+        chunk = min(chunk_pixels, n_pixels)
+        root = zarr.open_group(str(destination), mode="w")
+        matrix = root.create_array(
+            "X", shape=(n_pixels, len(peaks)), chunks=(chunk, len(peaks)), dtype="f4"
+        )
+        root.create_array("coordinates", data=coords, chunks=(chunk, 2))
+        root.create_array("peaks", data=peaks)
+        mpi = root.create_array("MPI", shape=(n_pixels,), chunks=(chunk,), dtype="f4")
+        lower, upper = peaks - tol, peaks + tol
+        for start in range(0, n_pixels, chunk):
+            stop = min(start + chunk, n_pixels)
+            block = np.empty((stop - start, len(peaks)), dtype=np.float32)
+            for row, spectrum in enumerate(range(start, stop)):
+                mz, intensity = parser.getspectrum(spectrum)
+                if np.any(mz[1:] < mz[:-1]):
+                    order = np.argsort(mz, kind="stable")
+                    mz, intensity = mz[order], intensity[order]
+                left = np.searchsorted(mz, lower, side="left")
+                right = np.searchsorted(mz, upper, side="right")
+                if np.isfinite(intensity).all():
+                    cumulative = np.empty(len(intensity) + 1, dtype=np.float64)
+                    cumulative[0] = 0
+                    np.cumsum(intensity, dtype=np.float64, out=cumulative[1:])
+                    block[row] = cumulative[right] - cumulative[left]
+                else:
+                    block[row] = [
+                        np.sum(intensity[a:b], dtype=np.float64) for a, b in zip(left, right)
+                    ]
+            matrix[start:stop] = block
+            mpi[start:stop] = block.sum(axis=1)
+
+        if sources != [_source_signature(source), _source_signature(ibd)]:
+            raise ValueError("The imzML or IBD file changed during extraction")
+        root.attrs.update({
+            "sources": sources,
+            "tolerance_da": tol,
+            "maldi_pixel_um": _maldi_pixel_size(parser.imzmldict),
+            "complete": True,
+        })
+
+
+def load_maldi(
+    imzml_path,
+    peaks_path=None,
+    *,
+    zarr_path=None,
+    tol=0.1,
+    chunk_pixels=2048,
+    backed=True,
+):
+    """Load acquired MALDI spectra into SpatialData using a persistent Zarr cache.
+
+    Intensities are summed over inclusive ±tol windows in one pass through the
+    spectra. With backed=True, the table's X is a lazy Dask array. Keep the
+    cache directory available for as long as any result references it.
+    backed=False loads the extracted matrix into memory for NumPy workflows.
+
+    By default the cache is written beside the imzML file with the suffix
+    .goatpy_maldi.zarr. A matching cache is reused. Choose a different
+    zarr_path when changing the source data, peaks, or tolerance.
+
+    Parameters
+    ----------
+    imzml_path : str or pathlib.Path
+        Source imzML file. Its matching IBD file must be beside it.
+    peaks_path : str, pathlib.Path, or None
+        CSV with the target m/z values. None uses the bundled peak list.
+    zarr_path : str, pathlib.Path, or None
+        Persistent extraction cache path.
+    tol : float
+        Inclusive mass tolerance in daltons on each side of a target peak.
+    chunk_pixels : int
+        Maximum number of spectra written in each matrix chunk.
+    backed : bool
+        Keep the intensity matrix Dask-backed, or load it into NumPy if False.
+
+    Returns
+    -------
+    SpatialData
+        Contains the maldi_adata table, centroids points, and pixels shapes.
+        Each table row corresponds to one acquired spectrum.
+    """
+    from tempfile import TemporaryDirectory
+    import dask.array as da
+    import zarr
+
+    source = Path(imzml_path).expanduser().resolve()
+    ibd = source.with_suffix(".ibd")
+    cache = (
+        source.with_suffix(".goatpy_maldi.zarr")
+        if zarr_path is None else Path(zarr_path).expanduser().resolve()
+    )
+    if cache in (source, ibd):
+        raise ValueError("zarr_path must differ from the input files")
+    peaks = np.asarray(
+        rd_peaks_from_package() if peaks_path is None else rd_peaks(peaks_path),
+        dtype=np.float64,
+    )
+    if peaks.ndim != 1 or not peaks.size or not np.isfinite(peaks).all():
+        raise ValueError("Expected a nonempty list of finite m/z values")
+    peaks.sort()
+    tol = float(tol)
+    if not np.isfinite(tol) or tol < 0:
+        raise ValueError("tol must be finite and nonnegative")
+    if not isinstance(chunk_pixels, (int, np.integer)) or chunk_pixels < 1:
+        raise ValueError("chunk_pixels must be a positive integer")
+
+    sources = [_source_signature(source), _source_signature(ibd)]
+    if not cache.exists():
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        # Publish only a completed cache. An extraction failure leaves no cache
+        # at the requested path, and a concurrent writer cannot replace it.
+        with TemporaryDirectory(prefix=".goatpy-", dir=cache.parent) as tmp:
+            staged = Path(tmp) / "maldi.zarr"
+            _extract_maldi_cache(source, ibd, staged, peaks, tol, int(chunk_pixels), sources)
+            try:
+                staged.rename(cache)
+            except OSError:
+                if not cache.is_dir():
+                    raise
+
+    root = zarr.open_group(str(cache), mode="r")
+    if (
+        not root.attrs.get("complete")
+        or root.attrs.get("sources") != sources
+        or root.attrs.get("tolerance_da") != tol
+        or not np.array_equal(root["peaks"][:], peaks)
+    ):
+        raise ValueError(f"Cache {cache} differs from the requested data or settings; choose a different zarr_path")
+
+    coords = root["coordinates"][:]
+    xy = coords - coords.min(axis=0)
+    ids = pd.Index(np.arange(len(coords)).astype(str))
+    obs = pd.DataFrame({
+        "x": xy[:, 0], "y": xy[:, 1],
+        "full_x": coords[:, 0], "full_y": coords[:, 1],
+        "MPI": root["MPI"][:],
+        "instance_id": ids.to_numpy(),
+        "region": pd.Categorical(["pixels"] * len(ids)),
+    }, index=ids)
+    var = pd.DataFrame(
+        {"mz_original": peaks.astype(str)}, index=[f"mz-{peak}" for peak in peaks]
+    )
+    matrix = da.from_zarr(str(cache), component="X") if backed else root["X"][:]
+    adata = AnnData(X=matrix, obs=obs, var=var, obsm={"spatial": xy})
+    adata.uns.update({
+        "maldi_path": str(source),
+        "maldi_cache_path": str(cache),
+        "maldi_disk_backed": bool(backed),
+    })
+    if root.attrs["maldi_pixel_um"] is not None:
+        adata.uns["maldi_pixel_um"] = root.attrs["maldi_pixel_um"]
+
+    centroids = obs[["x", "y", "instance_id"]].astype({"x": float, "y": float})
+    shapes = centroids_to_pixel_squares(centroids)
+    table = TableModel.parse(adata, region="pixels", region_key="region", instance_key="instance_id")
+    return SpatialData(
+        points={"centroids": PointsModel.parse(centroids)},
+        shapes={"pixels": ShapesModel.parse(shapes, transformations={"global": Identity()})},
+        tables={"maldi_adata": table},
+    )
+
+
 def glyco_spatialdata(imzml_path, peaks_path = None, tol = 0.1, pixel_size = 20, reduce_func = sum):
+    """Load MALDI with the original eager, ion-image-based workflow.
+
+    For new workflows, use :func:`load_maldi` to reuse a Zarr cache and keep
+    the matrix lazy. This function remains available for existing workflows
+    that expect intensity columns in the points element or a custom reducer.
+    """
 
     # Load Peaks
     if peaks_path is None:
@@ -143,7 +343,7 @@ def glyco_spatialdata(imzml_path, peaks_path = None, tol = 0.1, pixel_size = 20,
 
     # Create AnnData Object
     spectra_flat = np.array([spectra_all[y-1, x-1, :] for x, y in coords])
-    anndata = ad.AnnData(spectra_flat, dtype=np.float32)
+    anndata = ad.AnnData(spectra_flat.astype(np.float32, copy=False))
     anndata.var_names = np.array([str(pk) for pk in peaks])
     anndata.obs_names = np.array(list(map(str, range(len(coords)))))
     anndata.obs["full_x"] = coords[:, 0]

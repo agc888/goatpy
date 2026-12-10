@@ -9,18 +9,20 @@ mass spectrometry imaging with H&E histology registration and analysis.
    :caption: Getting started
 
    installation
+   quickstart
    guides/getting_started
 
 .. toctree::
    :maxdepth: 2
    :caption: Tutorials
 
+   guides/Tutorials/disk_backed_maldi
    guides/Tutorials/multi_sample_analysis
    guides/Tutorials/interactive_analysis_gui
    guides/Tutorials/ihc_alignment
    guides/Tutorials/mass_calibration
-   guides/Tutorials/additional_analyses.ipynb
-   guides/Tutorials/cell_deconvolution.ipynb
+   guides/Tutorials/additional_analyses
+   guides/Tutorials/cell_deconvolution
 
 
 .. toctree::

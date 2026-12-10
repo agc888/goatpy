@@ -29,26 +29,15 @@ Steps
 
 model_type
 ----------
-    "area_weighted"        Weighted mean of overlapping pixels (closed form baseline).
-    "morphology_prior"     Cells take their morphology-group profile (closed form baseline).
-    "nnls"                 Non-negative least squares (ridge only), initialised from the
-                           area-weighted estimate. Ill-posed when cells outnumber pixels.
-    "area_gaussian"        Gaussian NNLS regularised toward the area-weighted estimate.
-    "morphology_gaussian"  Gaussian NNLS regularised toward the morphology-group profile
-                           (default).
+- ``area_weighted`` uses a weighted mean of overlapping pixels.
+- ``morphology_prior`` uses the profile of each morphology group.
+- ``nnls`` fits a non-negative least-squares model.
+- ``area_gaussian`` regularises toward the area-weighted estimate.
+- ``morphology_gaussian`` regularises toward the morphology-group profile.
 
-This is a benchmark-grade estimator, not ground-truth intracellular quantification.
-
-Dependencies: numpy, scipy, pandas, scikit-learn, geopandas, anndata, spatialdata
-
----------------------------------------------------------------------------------------------------
-
-Visualisation for the output of `deconvolve_maldi_to_cells` (the "cell_decon" table).
-
-    compare_morphology_clusters(sdata, ...)   morphology groups: example cells + feature heatmap
-    plot_pixel_pies(sdata, color, ...)        per-pixel pie charts of any categorical .obs column
-    evaluate_deconvolution(sdata, ...)        pixel-level data vs deconvolved single-cell data
-    plot_model_comparison(metrics)            bar chart from compare_models() metrics
+The fitted intensities are estimates. The module also provides
+``compare_morphology_clusters``, ``plot_pixel_pies``,
+``evaluate_deconvolution``, and ``plot_model_comparison``.
 
 All functions take the SpatialData object and the table name (default "cell_decon").
 
@@ -556,14 +545,11 @@ def deconvolve_maldi_to_cells(
 
     Returns
     -------
-    AnnData (cells x m/z), cells with pixel overlap only.
-      .obsm["spatial"]           cell centroids in ``coordinate_system``
-      .obsm["pixel_weights"]     per-cell normalised overlap (as pixels_to_cells)
-      .obsm["pixel_overlap_area"] raw cell-pixel overlap areas
-      .obs                       n_pixels, frac_cell_covered, max_pixel_weight,
-                                 cell_area, cell_id, region, morphology_group*
-      .var["pixel_rmse"]         per-feature reconstruction RMSE
-      .uns["deconvolution"]      model_type, parameters, rmse, relative_error
+    AnnData
+        One observation per cell with pixel overlap and one variable per m/z.
+        Spatial centroids and pixel overlap arrays are stored in ``obsm``.
+        Cell metadata are stored in ``obs``, per-feature reconstruction error
+        in ``var["pixel_rmse"]``, and model metrics in ``uns["deconvolution"]``.
     """
     _check_model(model_type)
     if inplace and key_added in sdata.tables and not overwrite:

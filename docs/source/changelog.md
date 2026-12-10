@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.2.0 (in development)
+
+- Added `load_maldi` for one-pass MALDI extraction and reuse of a Zarr cache. Intensities are Dask-backed by default.
+- Added `align_spatialdata` to register an already-loaded MALDI object against H&E or IHC, with optional QuPath annotations.
+- Retained `glyco_spatialdata` and `load_and_align` for existing workflows.
+- Raised the Python minimum to 3.12 and updated Scanpy, Dask, Zarr, and the napari Qt backend.
+
 ## 1.1.0 (2026)
 
 ### New features

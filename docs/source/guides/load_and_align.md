@@ -1,86 +1,50 @@
-# Loading and aligning MALDI + H&E
+# Loading and aligning MALDI with H&E or IHC
 
-## Overview
-
-`load_and_align` is the core function of goatpy. It:
-
-1. Reads a MALDI imzML dataset and extracts ion images for a list of glycan peaks
-2. Loads an H&E whole-slide image at the MALDI pixel resolution
-3. Finds the best rotation and translation to register the two images using normalised
-   cross-correlation
-4. Builds a `SpatialData` object with the H&E canvas, MALDI pixels, and optional annotations
-   all in the same coordinate system
-
-## Basic usage
+Use `load_maldi` to extract intensities and `align_spatialdata` to register
+the loaded MALDI object. Keep the original MALDI object so you can retry
+registration without extracting the spectra again.
 
 ```python
 import goatpy as gp
 
-sdata = gp.load_and_align(
-    imzml_path="sample.imzML",
+maldi = gp.load_maldi(
+    "sample.imzML",
+    peaks_path="my_peaks.csv",  # optional; omit to use the bundled peak list
+    zarr_path="sample.maldi.zarr",
+)
+aligned = gp.align_spatialdata(
+    maldi,
     he_path="sample.svs",
+    geojson_path="annotations.geojson",  # optional QuPath export
 )
 ```
 
-## Parameters
+Keep the imzML and its matching IBD together when loading. The peaks CSV can
+contain a single m/z column with a header. By default, the intensity matrix at
+`maldi.tables["maldi_adata"].X` is a Dask array backed by the Zarr extraction
+cache. Keep that cache available while working with the loaded or aligned
+object. Use `backed=False` when a downstream workflow requires a NumPy matrix.
 
-| Parameter | Default | Description |
-|-----------|---------|-------------|
-| `imzml_path` | required | Path to `.imzML` file |
-| `he_path` | required | Path to H&E image. SVS/NDPI require openslide |
-| `peaks_path` | `None` | Path to peaks CSV. Uses bundled PEAKS.csv when `None` |
-| `geojson_path` | `None` | Path to QuPath GeoJSON annotation export |
-| `geojson_shapes_key` | `"annotations"` | Key for annotations in `sdata.shapes` |
-| `maldi_pixel_um` | `None` | MALDI pixel size in µm. Auto-read from imzML |
-| `he_pixel_um` | `None` | H&E native pixel size in µm. Auto-read from metadata |
-| `coarse_rotation_step` | `15` | Degrees between coarse rotation candidates (0–360°) |
-| `fine_rotation_range` | `5.0` | ±degrees for fine search around best coarse angle |
-| `fine_rotation_step` | `1.0` | Degree increment for fine search |
-| `buffer_px` | `150` | Canvas padding in pixels at registration resolution |
-| `img_upscaling` | `10` | Upscaling factor for the output H&E canvas |
-| `spectra_chunk_size` | `10` | Ion images loaded in parallel at once |
+## Registration and retries
 
-## Output SpatialData structure
+For IHC, pass `ihc_path` instead of `he_path`. The registered image appears
+in `aligned.images["he_image"]` or `aligned.images["ihc_image"]`. The registered
+pixel centres are in `aligned.tables["maldi_adata"].obsm["spatial"]`. Registration
+metadata, including the affine matrix, is in `uns["he_transform"]` on that table.
 
-```
-sdata
-├── images
-│   └── he_image          # Full registered H&E canvas (upscaled)
-├── shapes
-│   ├── pixels            # One square polygon per MALDI pixel
-│   └── annotations       # QuPath annotations (if geojson_path provided)
-├── points
-│   └── centroids         # Centroid of each MALDI pixel
-└── tables
-    └── maldi_adata       # AnnData: rows=pixels, cols=m/z peaks
-        ├── X             # Ion intensities (n_pixels × n_peaks)
-        ├── obs           # x, y, he_x, he_y, MPI columns
-        ├── var           # m/z peak labels
-        └── uns
-            ├── spatial   # Scanpy-compatible spatial slot
-            └── he_transform  # Registration parameters and affine matrix
-```
+Inspect the overlay and compare tissue boundaries. If the initial registration
+needs adjustment, call `align_spatialdata` again with the original `maldi`
+object. Supply `maldi_pixel_um` or `he_pixel_um` if the relevant metadata is
+absent or incorrect. A smaller `coarse_rotation_step` searches more angles.
+Adjust `buffer_px` if tissue is near the canvas edge.
 
-## Custom peaks
+## Existing workflows
 
-By default, goatpy uses a bundled list of 121 glycan peaks. To use your own:
+`glyco_spatialdata` and the one-call `load_and_align` remain available for
+existing workflows. The disk-backed tutorial compares the older and newer
+paths and explains when downstream operations may materialise data.
 
-```python
-sdata = gp.load_and_align(
-    imzml_path="sample.imzML",
-    he_path="sample.svs",
-    peaks_path="my_peaks.csv",
-)
-```
+[Disk-backed MALDI tutorial](Tutorials/disk_backed_maldi.ipynb)
 
-The peaks CSV should have one m/z value per line (with a header row), in the same
-format as the bundled `PEAKS.csv`.
-
-## Registration quality
-
-The registration score is logged during the run. A score above `0.5` generally indicates
-a good registration. If the score is low, try:
-
-- Increasing `coarse_rotation_step` resolution (e.g. `coarse_rotation_step=5`)
-- Adjusting `buffer_px` if the MALDI tissue is near the image edge
-- Explicitly passing `maldi_pixel_um` if the imzML metadata is incorrect
+For signatures and defaults, see {py:func}`goatpy.io.load_maldi` and
+{py:func}`goatpy.auto_align.align_spatialdata` in the API reference.

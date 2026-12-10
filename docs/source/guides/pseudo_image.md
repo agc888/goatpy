@@ -18,11 +18,11 @@ sdata = gp.Add_Pseudo_Image(sdata, "GPCA_clusters", cmap="tab20")
 
 ## Continuous columns
 
-Set `is_continuous=True` to automatically bin the values and apply a
+Set `is_continous=True` to automatically bin the values and apply a
 sequential colourmap:
 
 ```python
-sdata = gp.Add_Pseudo_Image(sdata, "MPI", is_continuous=True, cmap="viridis")
+sdata = gp.Add_Pseudo_Image(sdata, "MPI", is_continous=True, cmap="viridis")
 ```
 
 ## Parameters
@@ -33,8 +33,12 @@ sdata = gp.Add_Pseudo_Image(sdata, "MPI", is_continuous=True, cmap="viridis")
 | `tables` | `"maldi_adata"` | Table name in `sdata.tables` |
 | `library_id` | `"Spatial"` | Key in `adata.uns["spatial"]` |
 | `cmap` | `None` | Matplotlib colourmap name or dict mapping categories to RGB |
-| `is_continuous` | `False` | Bin continuous values before colouring |
+| `is_continous` | `False` | Bin continuous values before colouring |
 | `img_upscaling` | `1` | Additional upscaling for the pseudo-image |
+
+The API uses the spelling `is_continous`. Use an unaligned MALDI object for this
+workflow. The function derives image coordinates from `obs["x"]` and `obs["y"]`
+and can change the table’s plotting coordinates.
 
 ## Output
 

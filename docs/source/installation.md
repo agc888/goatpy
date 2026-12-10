@@ -2,7 +2,7 @@
 
 ## Requirements
 
-- Python 3.10 or later
+- Python 3.12 or later
 - A conda environment is strongly recommended due to the number of spatial biology dependencies
 
 ## Recommended: conda environment
@@ -11,21 +11,21 @@ Download the [`environment.yml`](https://github.com/agc888/goatpy/blob/main/envi
 
 ```bash
 conda env create -f environment.yml
-conda activate maldi
+conda activate goatpy-v12
 pip install goatpy
 ```
 
-This installs all required and optional dependencies, including napari for visualisation.
+For development, run `python -m pip install -e ".[dev]"` from your checkout after activating the environment.
 
 ## PyPI
 
-For a minimal install without napari:
+The base install includes napari with PyQt6:
 
 ```bash
 pip install goatpy
 ```
 
-With napari support:
+For additional image-reading support, install the napari extra:
 
 ```bash
 pip install "goatpy[napari]"
@@ -41,7 +41,7 @@ pip install git+https://github.com/agc888/goatpy.git
 
 | Extra | What it adds |
 |-------|-------------|
-| `napari` | Interactive visualisation via napari and napari-spatialdata |
+| `napari` | Additional TIFF slide support via tiffslide |
 | `docs` | Sphinx documentation build dependencies |
 | `dev` | Testing, linting, and formatting tools |
 

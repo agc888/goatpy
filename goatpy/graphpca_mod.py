@@ -4,7 +4,7 @@ gpca_mod_spatial.py
 GraphPCA replacement with spatial smoothing using cKDTree.
 """
 
-from typing import Optional, Tuple
+from typing import Optional
 import numpy as np
 from scipy import sparse
 from scipy.sparse.linalg import spsolve
@@ -87,27 +87,34 @@ def graphpca_spatialdata(
     alpha: float = 0.0,
     center: bool = True,
     kneighbors_mode: str = "connectivity",
-) -> Tuple[np.ndarray, Optional[np.ndarray], Optional[sparse.csr_matrix]]:
-    """
-    PCA with optional spatial smoothing.
-    
+):
+    """Run PCA with optional spatial smoothing on the selected MALDI table.
+
     Parameters
     ----------
-    sd : spatialdata object containing glycomics data
-    tables : str, table name in sd.tables
-    library_id : str, key in adata.obsm for spatial coordinates
+    sd : SpatialData
+        Object containing the intensity table.
+    tables : str
+        Name of the table in sd.tables.
+    library_id : str
+        Key in adata.obsm containing spatial coordinates.
     n_components : int
-    n_neighbors : int for spatial KNN
-    alpha : float, smoothing strength
+        Number of components to retain.
+    n_neighbors : int
+        Number of neighbours used for spatial smoothing.
+    alpha : float
+        Smoothing strength. Zero skips graph smoothing.
     center : bool
-    return_scores : bool
-    return_adjacency : bool
-    
+        Centre each feature before PCA.
+    kneighbors_mode : str
+        Weighting mode for the nearest-neighbour graph.
+
     Returns
     -------
-    components : (n_components, n_features)
-    scores : (n_samples, n_components)
-    adjacency : CSR adjacency used for smoothing
+    SpatialData
+        The input object with PCA scores stored in the table's
+        obsm["GraphPCA"]. The intensity matrix is materialised as a dense
+        NumPy array during computation.
     """
     adata = sd.tables[tables]
     X = adata.X

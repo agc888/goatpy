@@ -1,69 +1,34 @@
 # Quickstart
 
-## Load and register MALDI + H&E
-
-The main entry point is `load_and_align`, which reads an imzML dataset,
-loads an H&E image, registers them automatically, and returns a
-`SpatialData` object.
+Load the MALDI acquisition and register it against the H&E image. If you
+have QuPath annotations from the same slide, pass their GeoJSON export.
 
 ```python
 import goatpy as gp
 
-sdata = gp.load_and_align(
-    imzml_path="my_sample.imzML",
+maldi = gp.load_maldi("my_sample.imzML", zarr_path="my_sample.maldi.zarr")
+sdata = gp.align_spatialdata(
+    maldi,
     he_path="my_sample.svs",
+    geojson_path="annotations.geojson",  # optional; omit if unavailable
 )
 ```
 
-With QuPath annotations:
+Keep the Zarr cache available while working with either object. To test a
+different alignment, pass the original `maldi` to `align_spatialdata` again.
 
-```python
-sdata = gp.load_and_align(
-    imzml_path="my_sample.imzML",
-    he_path="my_sample.svs",
-    geojson_path="annotations.geojson",
-)
-```
-
-## Normalise
+## Normalise, cluster, and inspect the result
 
 ```python
 sdata = gp.normalize_spatialdata(sdata, table_name="maldi_adata", method="TIC")
-```
-
-## Dimensionality reduction
-
-```python
-sdata = gp.graphpca_spatialdata(sdata, n_components=30)
-```
-
-With spatial smoothing:
-
-```python
 sdata = gp.graphpca_spatialdata(sdata, n_components=30, alpha=0.5, n_neighbors=10)
-```
-
-## Clustering
-
-```python
 sdata = gp.get_kmean_clusters(sdata, n_clusters=8)
-```
 
-## Visualise
-
-```python
-# Pseudo-image from a cluster column
-sdata = gp.Add_Pseudo_Image(sdata, "GPCA_clusters")
-
-# Interactive napari viewer
 from napari_spatialdata import Interactive
+
 Interactive([sdata]).run()
 ```
 
-## Add annotations to an existing sdata object
-
-If you have already run `load_and_align` and want to add annotations later:
-
-```python
-sdata = gp.add_qupath_annotations(sdata, geojson_path="annotations.geojson")
-```
+GraphPCA materialises a dense intensity matrix. For large datasets, see
+the [disk-backed tutorial](guides/Tutorials/disk_backed_maldi.ipynb) for
+details on lazy loading and cache reuse.

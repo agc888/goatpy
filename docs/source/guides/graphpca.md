@@ -4,6 +4,8 @@
 
 `graphpca_spatialdata` performs PCA on the ion intensity matrix with optional
 spatial smoothing via a k-nearest-neighbour graph on the pixel coordinates.
+GraphPCA materialises the intensity matrix as a dense array, so allow enough
+memory for the matrix when using a disk-backed input.
 
 ```python
 sdata = gp.graphpca_spatialdata(
@@ -15,7 +17,7 @@ sdata = gp.graphpca_spatialdata(
 )
 ```
 
-Results are stored in `sdata["maldi_adata"].obsm["GraphPCA"]`.
+Results are stored in `sdata.tables["maldi_adata"].obsm["GraphPCA"]`.
 
 ### Spatial smoothing
 
@@ -39,13 +41,15 @@ sdata = gp.get_kmean_clusters(
 )
 ```
 
-Cluster labels are stored in `sdata["maldi_adata"].obs["GPCA_clusters"]` as
+Cluster labels are stored in `sdata.tables["maldi_adata"].obs["GPCA_clusters"]` as
 a categorical column.
 
 ## Visualising clusters as a pseudo-image
 
+For a MALDI object named `maldi` with clusters in its original pixel grid:
+
 ```python
-sdata = gp.Add_Pseudo_Image(sdata, "GPCA_clusters")
+maldi = gp.Add_Pseudo_Image(maldi, "GPCA_clusters")
 ```
 
 This creates a colour image in `sdata.images["optical_image"]` where each

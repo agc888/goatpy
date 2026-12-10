@@ -389,13 +389,16 @@ def plot_spectrum(
     label_min_intensity_pct : float, default 5.0
         Only draw a label if the matched bin's intensity is ≥ this percentage
         of the maximum spectrum intensity.
-    figsize : (width, height), default (14, 5)
+    figsize : tuple of float
+        Width and height in inches. Defaults to (14, 5).
     spectrum_color : str, default "#3a6fa8"
         Line colour for the binned spectrum.
     peak_color : str, default "#d9534f"
         Colour for curated peak overlay lines and labels.
     peak_linewidth : float, default 1.2
+        Width of the peak overlay lines.
     spectrum_linewidth : float, default 0.8
+        Width of the spectrum trace.
     ax : matplotlib Axes, optional
         Plot into an existing Axes.  A new figure is created when None.
     title : str, optional
@@ -628,8 +631,8 @@ def plot_spectra_comparison(
     sdata : SpatialData
     pixel_indices : list of int
         Row indices to overlay.
-    peaks_csv, mz_col, label_col, table_name, mz_range,
-    tolerance, label_top_n, figsize, show, save_path : same as ``plot_spectrum``
+    peaks_csv, mz_col, label_col, table_name, mz_range, tolerance, label_top_n, figsize, show, save_path : optional
+        See :func:`plot_spectrum` for these options.
 
     Returns
     -------

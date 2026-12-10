@@ -1,12 +1,16 @@
 import os
 import sys
+import tomllib
+from pathlib import Path
 
 sys.path.insert(0, os.path.abspath('../..'))
 
 project = 'goatpy'
 copyright = '2025, Andrew Causer'
 author = 'Andrew Causer'
-release = '0.1.0'
+repo_root = Path(__file__).resolve().parents[2]
+with (repo_root / "pyproject.toml").open("rb") as metadata:
+    release = tomllib.load(metadata)["project"]["version"]
 
 extensions = [
     'sphinx.ext.autodoc',
@@ -23,6 +27,7 @@ extensions = [
 
 autoapi_dirs = ['../../goatpy']
 autoapi_type = 'python'
+autoapi_add_toctree_entry = False
 autoapi_options = [
     'members',
     'undoc-members',
