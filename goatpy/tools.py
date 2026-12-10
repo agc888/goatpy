@@ -327,9 +327,9 @@ def merge_spatialdata(
     Merge a list of SpatialData objects into a single SpatialData object,
     suffixing each element key with its batch name to avoid collisions.
 
-    SpatialData elements (images, shapes, points) are never modified.
-    When offset_coords=True, only adata.obsm["spatial"] and adata.uns["spatial"]
-    are shifted so batches appear side-by-side in scanpy/squidpy plots.
+    The table’s spatial coordinates and image metadata are shifted so batches
+    appear side by side in Scanpy and Squidpy plots. The underlying SpatialData
+    elements keep their coordinates.
 
     Parameters
     ----------
@@ -339,10 +339,6 @@ def merge_spatialdata(
         and added to adata.obs["batch"].
     table_name : str
         Key of the AnnData table in each SpatialData object.
-    offset_coords : bool
-        If True, shift obsm["spatial"] and uns["spatial"] image coords
-        so batches appear side-by-side in scanpy/squidpy plots.
-        SpatialData elements are never modified regardless.
     feature_join : "inner" | "outer"
         "inner" keeps only features common to ALL samples.
         "outer" keeps all features, filling missing pixels with 0.
@@ -836,11 +832,9 @@ def extract_channel_intensity(
         Min-max normalise intensities to [0, 1] after filtering.
 
     filter_out : None or str
-        None   : No filtering.
-        "clip" : Clip values above filter_percentile.
-        "trim" : Remove values outside the central percentile
-                 interval (e.g. 2.5–97.5 for 95).
-        "mad"  : Remove extreme values based on robust MAD.
+        None skips filtering. Use ``"clip"`` to cap values above
+        filter_percentile, ``"trim"`` to retain the central percentile
+        interval, or ``"mad"`` to filter using median absolute deviation.
 
     filter_percentile : float
         Percentile used for clipping, or central percentage

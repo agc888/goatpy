@@ -109,7 +109,7 @@ def estimate_noise_level(intensity: np.ndarray, baseline_percentile: float = 25.
     """
     Cheap, robust noise-floor estimate for a single spectrum.
 
-    Takes the bottom `baseline_percentile`% of intensity values (i.e. the
+    Takes the lowest percentage of intensity values set by ``baseline_percentile`` (i.e. the
     points that are baseline/noise, not real peaks) and returns their
     median + a robust spread estimate (MAD, scaled to be comparable to a
     standard deviation). This is deliberately simple -- it doesn't try to
@@ -532,8 +532,8 @@ def calibrate_dataset(
         if you've checked the fallback rate isn't unreasonably high.
     min_snr : SNR gate passed to match_reference_peaks / coarse_prealign;
         set to 0 to disable.
-    coarse_prealign_enabled, coarse_tolerance, coarse_tolerance_unit,
-    coarse_method, coarse_n_sample : see coarse_prealign. coarse_tolerance
+    coarse_prealign_enabled, coarse_tolerance, coarse_tolerance_unit, coarse_method, coarse_n_sample : optional
+        See coarse_prealign. coarse_tolerance
         defaults to ppm now (1500 ppm, ~4x the fine tolerance) so its
         width scales consistently across the reference mass range instead
         of being relatively wider at low mass; widen it if coarse_prealign
@@ -855,8 +855,8 @@ def calibrate_imzml_file(
         datasets -- it defeats the whole point of streaming. Only turn it
         on for small files/quick inspection.
     show_progress : print/tqdm progress for both passes.
-    coarse_prealign_enabled, coarse_tolerance, coarse_tolerance_unit,
-    coarse_method, coarse_n_sample : see coarse_prealign. coarse_method
+    coarse_prealign_enabled, coarse_tolerance, coarse_tolerance_unit, coarse_method, coarse_n_sample : optional
+        See coarse_prealign. coarse_method
         is restricted to 'constant'/'linear'/'quadratic' so its fitted
         params (plain floats) can be sent to worker processes.
 
@@ -1035,7 +1035,10 @@ def plot_qc_spatial(
     good calibration) use a diverging colormap centered at 0, with
     symmetric limits.
 
-    shared_scale : if True (default), columns are grouped by their base
+    Parameters
+    ----------
+    shared_scale : bool
+        When True, columns are grouped by their base
         name with any trailing '_before'/'_after' stripped (e.g.
         'median_ppm_before' and 'median_ppm_after' both become
         'median_ppm'), and every column in a group shares ONE vmin/vmax,
@@ -1046,13 +1049,16 @@ def plot_qc_spatial(
         each panel silently rescaling to its own (likely much smaller,
         post-calibration) range. Set False to restore independent
         per-column scaling.
-    save_path : if given, saves the figure to this path (e.g. 'qc.png').
-    invert_y : True flips the y-axis so it matches typical MSI image
+    save_path : str or None
+        Optional path for saving the figure.
+    invert_y : bool
+        True flips the y-axis so it matches typical MSI image
         orientation (y increasing downward, as in image/pixel coordinates).
 
     Returns
     -------
-    fig : the matplotlib Figure (also saved to save_path if given).
+    fig : matplotlib.figure.Figure
+        The figure, also saved to save_path if given.
     """
     import matplotlib.pyplot as plt
     import matplotlib as mpl

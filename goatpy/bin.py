@@ -338,7 +338,7 @@ def _build_spatialdata_no_he(
     x = coords[:, 0].astype(float) - 1
     y = coords[:, 1].astype(float) - 1
 
-    adata = ad.AnnData(X, dtype=np.float32)
+    adata = ad.AnnData(X.astype(np.float32, copy=False))
     adata.var_names = [f"{mz:.4f}" for mz in bin_centres]
     adata.obs_names = [str(i) for i in range(n_pixels)]
 

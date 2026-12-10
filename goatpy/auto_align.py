@@ -76,7 +76,7 @@ from spatialdata import SpatialData
 from spatialdata.models import Image2DModel, PointsModel, ShapesModel, TableModel
 from spatialdata.transformations import Identity
 
-from .io import parmap, getimage, rd_peaks, rd_peaks_from_package
+from .io import _maldi_pixel_size, parmap, getimage, rd_peaks, rd_peaks_from_package
 from pyimzml.ImzMLParser import ImzMLParser
 
 
@@ -570,14 +570,10 @@ def _load_spectra(imzml_path: str,
 
 def _read_maldi_pixel_size(imzml_path: str) -> Optional[float]:
     try:
-        p = ImzMLParser(imzml_path)
-        for key in ['pixel size (x)', 'pixel size x', 'pixel size']:
-            val = p.imzmldict.get(key)
-            if val is not None:
-                return float(val)
+        parser = ImzMLParser(imzml_path, ibd_file=None)
+        return _maldi_pixel_size(parser.imzmldict)
     except Exception:
-        pass
-    return None
+        return None
 
 
 def _crop_offsets(spectra_sum: np.ndarray, cutoff: float = 0.5) -> tuple[int, int]:
@@ -1003,9 +999,10 @@ def _build_spatialdata(spectra_all: np.ndarray,
                        img_upscaling: int = 10,
                        library_id: str = "spatial",
                        ihc_canvas: Optional[np.ndarray] = None,
-                       ihc_channel_names: Optional[list[str]] = None) -> SpatialData:
+                       ihc_channel_names: Optional[list[str]] = None,
+                       loaded_table: Optional[ad.AnnData] = None,
+                       loaded_xy: Optional[np.ndarray] = None) -> SpatialData:
 
-    maldi_h, maldi_w, n_peaks = spectra_all.shape
     scale         = maldi_pixel_um / reg_mpp
     local_off_r, local_off_c = maldi_offset_in_canvas
 
@@ -1020,18 +1017,24 @@ def _build_spatialdata(spectra_all: np.ndarray,
     )
     _log(f"  H&E upscaled {us}x: {he_up_w}x{he_up_h}  ({he_up.nbytes/1e6:.0f} MB)")
 
-    grid_r, grid_c = np.mgrid[0: maldi_h, 0: maldi_w]
-    he_r = ((local_off_r + (grid_r.flatten() + 0.5) * scale) * us)
-    he_c = ((local_off_c + (grid_c.flatten() + 0.5) * scale) * us)
+    if loaded_table is None:
+        maldi_h, maldi_w, n_peaks = spectra_all.shape
+        grid_r, grid_c = np.mgrid[:maldi_h, :maldi_w]
+        x, y = grid_c.ravel(), grid_r.ravel()
+        adata = ad.AnnData(spectra_all.reshape(-1, n_peaks).astype(np.float32, copy=True))
+        adata.var_names = np.array([str(pk) for pk in peaks])
+        adata.obs_names = np.arange(adata.n_obs).astype(str)
+        adata.obs["x"] = x + crop_c
+        adata.obs["y"] = y + crop_r
+        adata.obs["MPI"] = np.ravel(adata.X.sum(axis=1))
+        pixel_idx = adata.obs_names.to_numpy()
+    else:
+        x, y = loaded_xy.T
+        adata = loaded_table.copy()
+        pixel_idx = adata.obs["instance_id"].to_numpy()
 
-    adata = ad.AnnData(spectra_all.reshape(-1, n_peaks).copy(), dtype=np.float32)
-    adata.var_names = np.array([str(pk) for pk in peaks])
-    adata.obs_names = np.array([str(i) for i in range(maldi_h * maldi_w)])
-
-    yy, xx = np.mgrid[crop_r: maldi_h + crop_r, crop_c: maldi_w + crop_c]
-    adata.obs["x"]   = xx.flatten()
-    adata.obs["y"]   = yy.flatten()
-    adata.obs["MPI"] = np.ravel(adata.X.sum(axis=1))
+    he_r = (local_off_r + (y + 0.5) * scale) * us
+    he_c = (local_off_c + (x + 0.5) * scale) * us
 
     adata.obsm["spatial"] = np.column_stack([he_c, he_r])
     adata.obs["he_x"]     = he_c
@@ -1048,14 +1051,15 @@ def _build_spatialdata(spectra_all: np.ndarray,
         }
     }
 
-    pixel_idx = np.arange(maldi_h * maldi_w).astype(str)
-    half      = us / 2.0
+    half = us * scale / 2.0 if loaded_table is not None else us / 2.0
     geoms     = [
         box(float(c) - half, float(r) - half,
             float(c) + half, float(r) + half)
         for r, c in zip(he_r, he_c)
     ]
     gdf    = gpd.GeoDataFrame({"cell_id": pixel_idx}, geometry=geoms)
+    if loaded_table is not None:
+        gdf.index = pd.Index(pixel_idx)
     shapes = ShapesModel.parse(gdf, transformations={"global": Identity()})
 
     pts_df    = pd.DataFrame({"x": he_c, "y": he_r, "cell_id": pixel_idx})
@@ -1106,15 +1110,13 @@ def _build_spatialdata(spectra_all: np.ndarray,
         shapes={"pixels": shapes},
     )
 
-    adata.obs["instance_id"] = sdata["pixels"].index
-    adata.obs["region"]      = "pixels"
-    adata.obs["region"]      = adata.obs["region"].astype("category")
-
-    table = TableModel.parse(
-        adata, region="pixels",
-        region_key="region", instance_key="instance_id",
-    )
-    sdata["maldi_adata"] = table
+    if loaded_table is None:
+        adata.obs["instance_id"] = sdata["pixels"].index
+        adata.obs["region"] = pd.Categorical(["pixels"] * adata.n_obs)
+        adata = TableModel.parse(
+            adata, region="pixels", region_key="region", instance_key="instance_id"
+        )
+    sdata["maldi_adata"] = adata
     return sdata
 
 
@@ -1123,7 +1125,7 @@ def _build_spatialdata(spectra_all: np.ndarray,
 # ---------------------------------------------------------------------------
 
 def load_and_align(
-    imzml_path: str,
+    imzml_path: Union[str, Path, SpatialData],
     he_path: Optional[str] = None,
     peaks_path: Optional[str] = None,
     geojson_path: Optional[Union[str, Path]] = None,
@@ -1152,7 +1154,8 @@ def load_and_align(
 ) -> SpatialData:
     """
     Load a MALDI imzML dataset and an H&E or IHC image, auto-register them,
-    and return a merged SpatialData object.
+    and return a merged SpatialData object. For a loaded MALDI object, use
+    :func:`align_spatialdata` to reuse its spectra.
 
     Exactly one of ``he_path`` or ``ihc_path`` must be supplied.  When
     ``ihc_path`` is given the function loads a multichannel TIFF / OME-TIFF
@@ -1162,8 +1165,8 @@ def load_and_align(
 
     Parameters
     ----------
-    imzml_path : str
-        Path to the .imzML file.
+    imzml_path : str, Path, or SpatialData
+        Path to the .imzML file or the unaligned result of :func:`load_maldi`.
     he_path : str or None
         Path to an H&E image (SVS, NDPI, TIFF, PNG, …).
         Supply either ``he_path`` or ``ihc_path``, not both.
@@ -1171,7 +1174,7 @@ def load_and_align(
         Path to peaks CSV.  Uses bundled PEAKS.csv when None.
     geojson_path : str, Path, or None
         Optional QuPath GeoJSON annotation export.
-    geojson_shapes_key : str, default "annotations"
+    geojson_shapes_key : str, default "Annotations"
     geojson_classification_key : str, default "classification"
     maldi_pixel_um : float or None
         MALDI pixel size in µm.  Auto-read from imzML when None.
@@ -1253,13 +1256,25 @@ def load_and_align(
 
     use_ihc = ihc_path is not None
 
-    # ------------------------------------------------------------------
-    # 0. Peaks
-    # ------------------------------------------------------------------
-    _log("Loading peaks ...")
-    peaks = rd_peaks(peaks_path) if peaks_path else rd_peaks_from_package()
-    peaks = sorted(peaks)
-    _log(f"  {len(peaks)} peaks")
+    loaded_table = None
+    loaded_xy = None
+    peaks = None
+    spectra_all = None
+    if isinstance(imzml_path, SpatialData):
+        loaded_table = imzml_path.tables["maldi_adata"]
+        if "he_transform" in loaded_table.uns:
+            raise ValueError("Pass the original unaligned SpatialData from load_maldi")
+        if not loaded_table.n_obs:
+            raise ValueError("Cannot register an empty MALDI table")
+        loaded_xy = loaded_table.obs[["x", "y"]].to_numpy(dtype=np.int64, copy=True)
+        loaded_xy -= loaded_xy.min(axis=0)
+        maldi_h, maldi_w = loaded_xy.max(axis=0)[::-1] + 1
+        detected = loaded_table.uns.get("maldi_pixel_um")
+    else:
+        imzml_path = os.fspath(imzml_path)
+        _log("Loading peaks ...")
+        peaks = sorted(rd_peaks(peaks_path) if peaks_path else rd_peaks_from_package())
+        _log(f"  {len(peaks)} peaks")
 
     # ------------------------------------------------------------------
     # 0b. Reference image native pixel size
@@ -1325,26 +1340,28 @@ def load_and_align(
     # 0c. MALDI pixel size
     # ------------------------------------------------------------------
     if maldi_pixel_um is None:
-        detected = _read_maldi_pixel_size(imzml_path)
+        if loaded_table is None:
+            detected = _read_maldi_pixel_size(imzml_path)
+            if detected is not None:
+                probe = ImzMLParser(imzml_path, ibd_file=None)
+                maldi_h = probe.imzmldict.get("max count of pixels y", 1)
+                maldi_w = probe.imzmldict.get("max count of pixels x", 1)
         if detected is not None:
             _log(f"  MALDI pixel size from imzML metadata: {detected} um/px")
-            _p_probe = ImzMLParser(imzml_path)
-            _maldi_h = _p_probe.imzmldict.get('max count of pixels y', 1)
-            _maldi_w = _p_probe.imzmldict.get('max count of pixels x', 1)
             _ref_thumb_w = ref_phys_w_um / detected
             _ref_thumb_h = ref_phys_h_um / detected
-            if _ref_thumb_w >= _maldi_w and _ref_thumb_h >= _maldi_h:
+            if _ref_thumb_w >= maldi_w and _ref_thumb_h >= maldi_h:
                 maldi_pixel_um = detected
                 _log(f"  Validated: ref thumbnail ({_ref_thumb_w:.0f}x{_ref_thumb_h:.0f} px) "
-                     f">= MALDI ({_maldi_w}x{_maldi_h} px)")
+                     f">= MALDI ({maldi_w}x{maldi_h} px)")
             else:
                 _log(f"  WARNING: imzML pixel size {detected} um makes ref thumbnail "
                      f"({_ref_thumb_w:.0f}x{_ref_thumb_h:.0f} px) smaller than MALDI "
-                     f"({_maldi_w}x{_maldi_h} px) -- likely wrong.")
+                     f"({maldi_w}x{maldi_h} px) -- likely wrong.")
                 for candidate in [10.0, 20.0, 50.0, 100.0, 200.0]:
                     _cw = ref_phys_w_um / candidate
                     _ch = ref_phys_h_um / candidate
-                    if _cw >= _maldi_w * 0.5 and _ch >= _maldi_h * 0.5:
+                    if _cw >= maldi_w * 0.5 and _ch >= maldi_h * 0.5:
                         maldi_pixel_um = candidate
                         _log(f"  Auto-selected maldi_pixel_um={candidate} um/px")
                         break
@@ -1359,37 +1376,29 @@ def load_and_align(
 
     _log(f"  maldi_pixel_um={maldi_pixel_um}  ref_pixel_um={ref_pixel_um:.4f}")
 
-    # ------------------------------------------------------------------
-    # 2. MALDI crop offsets
-    # ------------------------------------------------------------------
-    _log("Computing MALDI crop offsets ...")
-    tic_probe = np.nansum(
-        np.stack([getimage(pk, path=imzml_path, tol=tol, reduce_func=reduce_func) for pk in peaks[:5]], axis=-1),
-        axis=-1,
-    )
-    crop_r, crop_c = _crop_offsets(tic_probe)
-    _log(f"  Crop: row={crop_r}, col={crop_c}")
-    del tic_probe
-    gc.collect()
-
-    # ------------------------------------------------------------------
-    # 3. Load spectra
-    # ------------------------------------------------------------------
-    _log(f"Loading {len(peaks)} ion images (chunk={spectra_chunk_size}) with {tol} Da tolerance per peak ...")
-    spectra_all = _load_spectra(
-        imzml_path, peaks,
-        chunk_size=spectra_chunk_size,
-        crop_r=crop_r, crop_c=crop_c,
-        tol=tol,
-        reduce_func=reduce_func,
-    )
-    _log(f"  spectra_all: {spectra_all.shape}  ({spectra_all.nbytes/1e6:.0f} MB)")
-
-    # ------------------------------------------------------------------
-    # 4. MALDI registration image
-    # ------------------------------------------------------------------
-    _log("Preparing MALDI template ...")
-    maldi_tic  = spectra_all.sum(axis=-1).astype(np.float32)
+    if loaded_table is None:
+        _log("Computing MALDI crop offsets ...")
+        tic_probe = np.nansum(
+            np.stack([getimage(pk, path=imzml_path, tol=tol, reduce_func=reduce_func)
+                      for pk in peaks[:5]], axis=-1),
+            axis=-1,
+        )
+        crop_r, crop_c = _crop_offsets(tic_probe)
+        _log(f"  Crop: row={crop_r}, col={crop_c}")
+        del tic_probe
+        gc.collect()
+        _log(f"Loading {len(peaks)} ion images (chunk={spectra_chunk_size}) ...")
+        spectra_all = _load_spectra(
+            imzml_path, peaks, chunk_size=spectra_chunk_size,
+            crop_r=crop_r, crop_c=crop_c, tol=tol, reduce_func=reduce_func,
+        )
+        maldi_tic = spectra_all.sum(axis=-1).astype(np.float32)
+    else:
+        crop_r = crop_c = 0
+        # Only MPI and coordinates are needed for registration. X stays lazy.
+        maldi_tic = np.zeros((maldi_h, maldi_w), dtype=np.float32)
+        x, y = loaded_xy.T
+        np.add.at(maldi_tic, (y, x), loaded_table.obs["MPI"].to_numpy())
     maldi_gray = _maldi_to_grayscale(maldi_tic)
     # Template size: the search canvas is forced to be at least this big, so
     # the output canvas must be built with the same minimums.
@@ -1534,7 +1543,7 @@ def load_and_align(
 
     x0, y0, x1, y1 = _union_crop(
         ch, cw, M_stored, ref_reg_w, ref_reg_h,
-        best_idx, spectra_all.shape[:2], maldi_pixel_um / loaded_mpp,
+        best_idx, (tmpl_h, tmpl_w), maldi_pixel_um / loaded_mpp,
     )
 
     if use_ihc:
@@ -1587,6 +1596,8 @@ def load_and_align(
         img_upscaling          = img_upscaling,
         ihc_canvas             = ihc_canvas_reg if use_ihc else None,
         ihc_channel_names      = ihc_ch_names,
+        loaded_table           = loaded_table,
+        loaded_xy              = loaded_xy,
     )
 
     if annotation_gdf is not None:
@@ -1628,7 +1639,8 @@ def load_and_align(
 
     sdata["maldi_adata"].uns["he_transform"] = transform_meta
 
-    sdata["maldi_adata"].uns["maldi_path"] = imzml_path
+    if loaded_table is None:
+        sdata["maldi_adata"].uns["maldi_path"] = imzml_path
 
     _log(
         f"  Transform stored: mode={'ihc' if use_ihc else 'he'}  "
@@ -1639,3 +1651,45 @@ def load_and_align(
 
     _log("Done.")
     return sdata
+
+
+def align_spatialdata(
+    sdata: SpatialData,
+    he_path: Optional[Union[str, Path]] = None,
+    geojson_path: Optional[Union[str, Path]] = None,
+    *,
+    ihc_path: Optional[Union[str, Path]] = None,
+    **registration_options: Any,
+) -> SpatialData:
+    """Register an unaligned MALDI SpatialData returned by :func:`load_maldi`.
+
+    Returns a new SpatialData with registered images, pixels, centroids, and
+    the MALDI table. The input remains available for retries. If supplied,
+    QuPath GeoJSON coordinates must be in the reference image's native pixels
+    so that the same registration and canvas adjustments apply to both.
+    Additional registration options are shared with :func:`load_and_align`.
+
+    Parameters
+    ----------
+    sdata : SpatialData
+        Unaligned object returned by :func:`load_maldi`.
+    he_path : str, pathlib.Path, or None
+        H&E image to register. Supply exactly one of he_path and ihc_path.
+    geojson_path : str, pathlib.Path, or None
+        Optional QuPath annotation export from the reference image.
+    ihc_path : str, pathlib.Path, or None
+        IHC image to register in place of an H&E image.
+    **registration_options
+        Registration settings such as maldi_pixel_um, he_pixel_um,
+        coarse_rotation_step, buffer_px, or geojson_shapes_key.
+
+    Returns
+    -------
+    SpatialData
+        Registered image and MALDI elements in the global coordinate system.
+        The table retains its existing intensity backend.
+    """
+    return load_and_align(
+        sdata, he_path=he_path, geojson_path=geojson_path, ihc_path=ihc_path,
+        **registration_options,
+    )

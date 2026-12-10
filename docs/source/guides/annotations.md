@@ -1,65 +1,48 @@
 # QuPath annotations
 
-goatpy can transform QuPath GeoJSON annotation exports into the registered
-coordinate system so they overlay correctly on the H&E canvas.
+Export a GeoJSON FeatureCollection from the same H&E image you use for
+registration. Keep the coordinates in the image's native pixel space.
 
-## During registration
-
-Pass `geojson_path` directly to `load_and_align`:
+## Apply the H&E transform during registration
 
 ```python
-sdata = gp.load_and_align(
-    imzml_path="sample.imzML",
+aligned = gp.align_spatialdata(
+    maldi,
     he_path="sample.svs",
     geojson_path="annotations.geojson",
-    geojson_shapes_key="annotations",         # key in sdata.shapes
-    geojson_classification_key="classification",  # column in the GeoDataFrame
 )
-```
-
-## After registration
-
-If `sdata` was already built without annotations, add them afterwards:
-
-```python
-sdata = gp.add_qupath_annotations(
-    sdata,
-    geojson_path="annotations.geojson",
-    shapes_key="annotations",
-)
-```
-
-This reads the affine matrix stored in `sdata["maldi_adata"].uns["he_transform"]`
-to reproduce the exact same transform used during registration.
-
-## Exporting from QuPath
-
-In QuPath, export annotations via:
-
-**File → Export annotations → GeoJSON**
-
-Make sure to export with **"Include default excluded objects"** unchecked, and
-leave coordinates in the default native pixel space (do not apply any scaling).
-
-## Accessing annotation labels
-
-The classification column is stored as a categorical in the shapes GeoDataFrame:
-
-```python
-ann = sdata.shapes["annotations"]
+ann = aligned.shapes["Annotations"]
 print(ann["classification"].unique())
-
-# Filter to a specific class
-tumor = ann[ann["classification"] == "Tumor"]
 ```
 
-## Visualising with spatialdata-plot
+GOATPY applies the H&E registration transform to the polygons. To include an
+annotation export after an initial registration, rerun `align_spatialdata`
+with the original loaded `maldi` and the same registration settings. The
+MALDI spectra are reused.
+
+## Add annotations in native image coordinates
+
+Use `add_annotations` on an unregistered H&E object when the polygons already
+share its pixel coordinates. This function adds shapes directly and does not
+apply the automatic registration transform.
 
 ```python
-sdata.pl.render_images("he_image").pl.render_shapes(
-    "annotations",
+he = gp.he_spatialdata("sample.svs")
+he = gp.add_annotations(he, "annotations.geojson")
+```
+
+## Check the registered overlay
+
+```python
+import spatialdata_plot
+
+aligned.pl.render_images("he_image").pl.render_shapes(
+    "Annotations",
     color="classification",
     fill_alpha=0.3,
     outline_alpha=0.9,
 ).pl.show(coordinate_systems="global")
 ```
+
+For the native-coordinate import signature, see
+{py:func}`goatpy.he_image.add_annotations`.

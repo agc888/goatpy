@@ -4,22 +4,21 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "goatpy"
-version = "1.1.1"
+version = "1.2.0.dev0"
 description = "Spatial Glycomics Analysis Toolkit — MALDI imaging + H&E registration and analysis."
 authors = [
   { name = "Andrew Causer", email = "causer.ag@gmail.com" }
 ]
 readme = "README.md"
 license = { file = "LICENSE" }
-requires-python = ">=3.10"
+requires-python = ">=3.12"
 keywords = ["spatial", "glycomics", "MALDI", "imaging", "spatialdata", "H&E", "registration"]
 classifiers = [
   "Development Status :: 4 - Beta",
   "Intended Audience :: Science/Research",
   "License :: OSI Approved :: MIT License",
   "Programming Language :: Python :: 3",
-  "Programming Language :: Python :: 3.10",
-  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
   "Topic :: Scientific/Engineering :: Bio-Informatics",
   "Topic :: Scientific/Engineering :: Image Processing",
 ]
@@ -32,9 +31,13 @@ dependencies = [
   "spatialdata>=0.4",
   "spatialdata-io>=0.3",
   "tifffile>=2025.5",
-  "scanpy>=1.11",
+  "scanpy[dask,dask-ml]>=1.12,<1.13",
+  "dask[array]>=2024.5.1",
+  "zarr>=3",
   "squidpy>=1.6",
   "geopandas>=1.0",
+  "rasterio",
+  "affine",
   "shapely>=2.0",
   "opencv-python>=4.8",
   "pillow>=10.0",
@@ -45,21 +48,18 @@ dependencies = [
   "matplotlib>=3.7",
   "psutil>=5.9",
   "sopa>=2.0",
-  "napari",
+  "napari[pyqt6]>=0.10",
   "openslide-python",
   "openslide-bin",
-  "pyqt5",
+  "qtpy>=2.0",
   "napari-spatialdata",
   "metaspace-converter>=1.1",
 ]
 
 [project.optional-dependencies]
 napari = [
-  "napari>=0.4.19",
   "tiffslide",
   "napari-spatialdata>=0.5",
-  "pyqt5>=5.15",
-  "qtpy>=2.0",
 ]
 docs = [
   "sphinx>=7.0",

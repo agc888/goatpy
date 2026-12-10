@@ -7,7 +7,7 @@
 [![PyPI version](https://badge.fury.io/py/goatpy.svg)](https://badge.fury.io/py/goatpy)
 [![Documentation Status](https://readthedocs.org/projects/goatpy/badge/?version=latest)](https://goatpy.readthedocs.io/en/latest/?badge=latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
-[![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
+[![Python 3.12+](https://img.shields.io/badge/python-3.12+-blue.svg)](https://www.python.org/downloads/)
 
 **goatpy** is a Python toolkit for spatial glycomics analysis, combining MALDI mass spectrometry imaging with H&E histology. It provides automatic image registration, pseudo-image generation, spatial PCA, and annotation tools built on top of the [SpatialData](https://spatialdata.scverse.org/) framework.
 
@@ -20,7 +20,7 @@
 - **Landmark alignment GUI** — interactive napari-based landmark alignment tool
 - **SpatialData native** — all outputs are standard `SpatialData` objects, compatible with the scverse ecosystem
 - **Deconvolution** — analyse mixed signals in spatial glycomics data.
-- **Single-cell H&E analysis** — segment cells in H&E images with SOPA and StarDist, align cell boundaries with MALDI imaging data, and use `pixel_to_cells` to assign pixel-level measurements to overlapping cells for pseudo-single-cell analysis and clustering.
+- **Single-cell H&E analysis** — segment cells in H&E images with SOPA and StarDist, align cell boundaries with MALDI imaging data, and use `pixels_to_cells` to assign pixel-level measurements to overlapping cells for pseudo-single-cell analysis and clustering.
 
 ## Installation
 
@@ -30,7 +30,7 @@ Download [`environment.yml`](https://github.com/agc888/goatpy/blob/main/environm
 
 ```bash
 conda env create -f environment.yml
-conda activate maldi
+conda activate goatpy-v12
 pip install goatpy
 ```
 
@@ -54,15 +54,28 @@ pip install git+https://github.com/agc888/goatpy.git
 
 ## Quick start
 
+### Load once and retry alignment
+
 ```python
 import goatpy as gp
 
-# Load and register MALDI + H&E
-sdata = gp.load_and_align(
-    imzml_path="my_sample.imzML",
+maldi = gp.load_maldi("my_sample.imzML", zarr_path="my_sample.maldi.zarr")
+sdata = gp.align_spatialdata(
+    maldi,
     he_path="my_sample.svs",
-    geojson_path="annotations.geojson",  # optional QuPath annotations
+    geojson_path="annotations.geojson",  # optional QuPath export from this H&E
 )
+```
+
+Keep the Zarr directory while using either result. The MALDI intensity table is
+Dask-backed by default, and rerunning alignment with the same `maldi` object
+reuses the extracted spectra. Pass `backed=False` to `load_maldi` when a
+downstream workflow requires a NumPy matrix.
+
+### Analysis after registration
+
+```python
+import goatpy as gp
 
 # Normalise intensities
 sdata = gp.normalize_spatialdata(sdata, table_name="maldi_adata", method="TIC")
